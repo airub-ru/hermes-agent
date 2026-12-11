@@ -136,6 +136,101 @@ export const otherClient = (
   return { exited, finishedMeanwhile: existsSync(done) }
 }
 
+// Another TUI process that loads its queue now and, once `start`ed, runs `command` (a /queue
+// move) on it. Its save number `failRename` fails before its rename, as a full disk would, and
+// before taking the journal lock a `pauseAtLock + 1`th time it waits until `go`. `waitFor` waits
+// up to `ms` for it to pause or finish and says which; `exited` settles with the move's notice.
+export const otherMover = (command: string, failRename: number, pauseAtLock: number) => {
+  const scratch = mkdtempSync(join(destination.profileHome, 'mover-'))
+  const file = (name: string) => join(scratch, name)
+
+  const child = spawn(
+    process.execPath,
+    [
+      '--import',
+      'tsx',
+      '--input-type=module',
+      '-e',
+      `
+    import fs, { existsSync, writeFileSync } from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { applyQueuePlan, planQueueSlash } from './src/app/queueSlash.ts';
+    import { journalLockTiming, loadPendingInputs } from './src/lib/pendingInputs.ts';
+    const env = process.env;
+    const file = name => env.SCRATCH + '/' + name;
+    const until = name => { while (!existsSync(file(name))) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5) };
+    journalLockTiming.wait = 30000;
+    const items = loadPendingInputs(JSON.parse(env.DESTINATION));
+    const { linkSync, renameSync } = fs;
+    let locks = 0, renames = 0, paused = false;
+    fs.linkSync = (from, to) => {
+      if (String(to).endsWith('.lock') && locks === Number(env.PAUSE) && !paused) {
+        paused = true;
+        writeFileSync(file('paused'), '');
+        until('go');
+      }
+      linkSync(from, to);
+      if (String(to).endsWith('.lock')) locks++;
+    };
+    fs.renameSync = (from, to) => {
+      if (++renames === Number(env.FAIL)) throw new Error('disk full');
+      renameSync(from, to);
+    };
+    syncBuiltinESMExports();
+    writeFileSync(file('ready'), '');
+    until('start');
+    const plan = planQueueSlash(env.COMMAND, env.COMMAND);
+    const notice = applyQueuePlan(plan, { items, refresh() {}, removeAt() {}, rows: items.map(item => item.display) });
+    writeFileSync(file('done'), notice);
+  `
+    ],
+    {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        COMMAND: command,
+        DESTINATION: JSON.stringify(destination),
+        FAIL: String(failRename),
+        PAUSE: String(pauseAtLock),
+        SCRATCH: scratch
+      },
+      stdio: ['ignore', 'ignore', 'pipe']
+    }
+  )
+
+  let stderr = ''
+  child.stderr.on('data', chunk => (stderr += chunk))
+
+  const exited = new Promise<string>(resolve =>
+    child.on('exit', code => resolve(code === 0 ? real.readFileSync(file('done'), 'utf8') : `exit ${code}: ${stderr}`))
+  )
+
+  const waitFor = (ms: number) => {
+    for (const deadline = Date.now() + ms; Date.now() < deadline && child.exitCode === null; sleep(5)) {
+      for (const state of ['done', 'paused'] as const) {
+        if (existsSync(file(state))) {
+          return state
+        }
+      }
+    }
+
+    return existsSync(file('done')) ? 'done' : 'waiting'
+  }
+
+  for (const deadline = Date.now() + 30_000; !existsSync(file('ready')); sleep(5)) {
+    if (Date.now() > deadline || child.exitCode !== null) {
+      throw new Error(`the other client never started: ${stderr}`)
+    }
+  }
+
+  return {
+    exited,
+    go: () => real.writeFileSync(file('go'), ''),
+    start: () => real.writeFileSync(file('start'), ''),
+    waitFor
+  }
+}
+
 // Another live client's lock by default: this process's pid, live on every platform, under a
 // thread id that is not this one, so it is not this process's own leftover either.
 export const holdLock = (owner: { at?: number; host?: string; pid?: number; thread?: number; token?: string }) => {
